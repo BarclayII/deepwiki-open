@@ -8,6 +8,13 @@
       "encoding_format": "float"
     }
   },
+  "embedder_openrouter": {
+    "client_class": "OpenRouterClient",
+    "batch_size": 500,
+    "model_kwargs": {
+      "model": "openai/text-embedding-3-small"
+    }
+  },
   "embedder_ollama": {
     "client_class": "OllamaClient",
     "model_kwargs": {

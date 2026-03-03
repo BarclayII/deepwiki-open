@@ -3,6 +3,7 @@
 from typing import Dict, Sequence, Optional, Any, List
 import logging
 import json
+import traceback
 import aiohttp
 import requests
 from requests.exceptions import RequestException, Timeout
@@ -12,9 +13,12 @@ from adalflow.core.types import (
     CompletionUsage,
     ModelType,
     GeneratorOutput,
+    EmbedderOutput,
 )
+from adalflow.components.model_client.utils import parse_embedding_response
 
 log = logging.getLogger(__name__)
+
 
 class OpenRouterClient(ModelClient):
     __doc__ = r"""A component wrapper for the OpenRouter API client.
@@ -45,28 +49,24 @@ class OpenRouterClient(ModelClient):
     def init_sync_client(self):
         """Initialize the synchronous OpenRouter client."""
         from api.config import OPENROUTER_API_KEY
+
         api_key = OPENROUTER_API_KEY
         if not api_key:
             log.warning("OPENROUTER_API_KEY not configured")
 
         # OpenRouter doesn't have a dedicated client library, so we'll use requests directly
-        return {
-            "api_key": api_key,
-            "base_url": "https://openrouter.ai/api/v1"
-        }
+        return {"api_key": api_key, "base_url": "https://openrouter.ai/api/v1"}
 
     def init_async_client(self):
         """Initialize the asynchronous OpenRouter client."""
         from api.config import OPENROUTER_API_KEY
+
         api_key = OPENROUTER_API_KEY
         if not api_key:
             log.warning("OPENROUTER_API_KEY not configured")
 
         # For async, we'll use aiohttp
-        return {
-            "api_key": api_key,
-            "base_url": "https://openrouter.ai/api/v1"
-        }
+        return {"api_key": api_key, "base_url": "https://openrouter.ai/api/v1"}
 
     def convert_inputs_to_api_kwargs(
         self, input: Any, model_kwargs: Dict = None, model_type: ModelType = None
@@ -81,18 +81,19 @@ class OpenRouterClient(ModelClient):
             # Convert input to messages format if it's a string
             if isinstance(input, str):
                 messages = [{"role": "user", "content": input}]
-            elif isinstance(input, list) and all(isinstance(msg, dict) for msg in input):
+            elif isinstance(input, list) and all(
+                isinstance(msg, dict) for msg in input
+            ):
                 messages = input
             else:
-                raise ValueError(f"Unsupported input format for OpenRouter: {type(input)}")
+                raise ValueError(
+                    f"Unsupported input format for OpenRouter: {type(input)}"
+                )
 
             # For debugging
             log.info(f"Messages for OpenRouter: {messages}")
 
-            api_kwargs = {
-                "messages": messages,
-                **model_kwargs
-            }
+            api_kwargs = {"messages": messages, **model_kwargs}
 
             # Ensure model is specified
             if "model" not in api_kwargs:
@@ -100,11 +101,20 @@ class OpenRouterClient(ModelClient):
 
             return api_kwargs
 
-        elif model_type == ModelType.EMBEDDING:
-            # OpenRouter doesn't support embeddings directly
-            # We could potentially use a specific model through OpenRouter for embeddings
-            # but for now, we'll raise an error
-            raise NotImplementedError("OpenRouter client does not support embeddings yet")
+        elif model_type == ModelType.EMBEDDER:
+            # Handle embedding - convert input to list format
+            if isinstance(input, str):
+                input = [input]
+            if not isinstance(input, Sequence):
+                raise TypeError("input must be a sequence of text")
+
+            api_kwargs = {"input": input, **model_kwargs}
+
+            # Ensure model is specified - default to OpenAI's embedding model via OpenRouter
+            if "model" not in api_kwargs:
+                api_kwargs["model"] = "openai/text-embedding-3-small"
+
+            return api_kwargs
 
         else:
             raise ValueError(f"Unsupported model type: {model_type}")
@@ -118,10 +128,12 @@ class OpenRouterClient(ModelClient):
         if not self.async_client.get("api_key"):
             error_msg = "OPENROUTER_API_KEY not configured. Please set this environment variable to use OpenRouter."
             log.error(error_msg)
+
             # Instead of raising an exception, return a generator that yields the error message
             # This allows the error to be displayed to the user in the streaming response
             async def error_generator():
                 yield error_msg
+
             return error_generator()
 
         api_kwargs = api_kwargs or {}
@@ -132,7 +144,7 @@ class OpenRouterClient(ModelClient):
                 "Authorization": f"Bearer {self.async_client['api_key']}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://github.com/AsyncFuncAI/deepwiki-open",  # Optional
-                "X-Title": "DeepWiki"  # Optional
+                "X-Title": "DeepWiki",  # Optional
             }
 
             # Always use non-streaming mode for OpenRouter
@@ -140,25 +152,30 @@ class OpenRouterClient(ModelClient):
 
             # Make the API call
             try:
-                log.info(f"Making async OpenRouter API call to {self.async_client['base_url']}/chat/completions")
+                log.info(
+                    f"Making async OpenRouter API call to {self.async_client['base_url']}/chat/completions"
+                )
                 log.info(f"Request headers: {headers}")
                 log.info(f"Request body: {api_kwargs}")
 
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(trust_env=True) as session:
                     try:
                         async with session.post(
                             f"{self.async_client['base_url']}/chat/completions",
                             headers=headers,
                             json=api_kwargs,
-                            timeout=60
+                            timeout=300,
                         ) as response:
                             if response.status != 200:
                                 error_text = await response.text()
-                                log.error(f"OpenRouter API error ({response.status}): {error_text}")
+                                log.error(
+                                    f"OpenRouter API error ({response.status}): {error_text}"
+                                )
 
                                 # Return a generator that yields the error message
                                 async def error_response_generator():
                                     yield f"OpenRouter API error ({response.status}): {error_text}"
+
                                 return error_response_generator()
 
                             # Get the full response
@@ -169,12 +186,18 @@ class OpenRouterClient(ModelClient):
                             async def content_generator():
                                 if "choices" in data and len(data["choices"]) > 0:
                                     choice = data["choices"][0]
-                                    if "message" in choice and "content" in choice["message"]:
+                                    if (
+                                        "message" in choice
+                                        and "content" in choice["message"]
+                                    ):
                                         content = choice["message"]["content"]
                                         log.info("Successfully retrieved response")
 
                                         # Check if the content is XML and ensure it's properly formatted
-                                        if content.strip().startswith("<") and ">" in content:
+                                        if (
+                                            content.strip().startswith("<")
+                                            and ">" in content
+                                        ):
                                             # It's likely XML, let's make sure it's properly formatted
                                             try:
                                                 # Extract the XML content
@@ -182,11 +205,17 @@ class OpenRouterClient(ModelClient):
 
                                                 # Check if it's a wiki_structure XML
                                                 if "<wiki_structure>" in xml_content:
-                                                    log.info("Found wiki_structure XML, ensuring proper format")
+                                                    log.info(
+                                                        "Found wiki_structure XML, ensuring proper format"
+                                                    )
 
                                                     # Extract just the wiki_structure XML
                                                     import re
-                                                    wiki_match = re.search(r'<wiki_structure>[\s\S]*?<\/wiki_structure>', xml_content)
+
+                                                    wiki_match = re.search(
+                                                        r"<wiki_structure>[\s\S]*?<\/wiki_structure>",
+                                                        xml_content,
+                                                    )
                                                     if wiki_match:
                                                         # Get the raw XML
                                                         raw_xml = wiki_match.group(0)
@@ -201,26 +230,52 @@ class OpenRouterClient(ModelClient):
                                                             fixed_xml = clean_xml
 
                                                             # Replace & with &amp; if not already part of an entity
-                                                            fixed_xml = re.sub(r'&(?!amp;|lt;|gt;|apos;|quot;)', '&amp;', fixed_xml)
+                                                            fixed_xml = re.sub(
+                                                                r"&(?!amp;|lt;|gt;|apos;|quot;)",
+                                                                "&amp;",
+                                                                fixed_xml,
+                                                            )
 
                                                             # Fix other common XML issues
-                                                            fixed_xml = fixed_xml.replace('</', '</').replace('  >', '>')
+                                                            fixed_xml = (
+                                                                fixed_xml.replace(
+                                                                    "</", "</"
+                                                                ).replace("  >", ">")
+                                                            )
 
                                                             # Try to parse the fixed XML
-                                                            from xml.dom.minidom import parseString
+                                                            from xml.dom.minidom import (
+                                                                parseString,
+                                                            )
+
                                                             dom = parseString(fixed_xml)
 
                                                             # Get the pretty-printed XML with proper indentation
-                                                            pretty_xml = dom.toprettyxml()
+                                                            pretty_xml = (
+                                                                dom.toprettyxml()
+                                                            )
 
                                                             # Remove XML declaration
-                                                            if pretty_xml.startswith('<?xml'):
-                                                                pretty_xml = pretty_xml[pretty_xml.find('?>')+2:].strip()
+                                                            if pretty_xml.startswith(
+                                                                "<?xml"
+                                                            ):
+                                                                pretty_xml = pretty_xml[
+                                                                    pretty_xml.find(
+                                                                        "?>"
+                                                                    )
+                                                                    + 2 :
+                                                                ].strip()
 
-                                                            log.info(f"Extracted and validated XML: {pretty_xml[:100]}...")
+                                                            log.info(
+                                                                f"Extracted and validated XML: {pretty_xml[:100]}..."
+                                                            )
                                                             yield pretty_xml
-                                                        except Exception as xml_parse_error:
-                                                            log.warning(f"XML validation failed: {str(xml_parse_error)}, using raw XML")
+                                                        except (
+                                                            Exception
+                                                        ) as xml_parse_error:
+                                                            log.warning(
+                                                                f"XML validation failed: {str(xml_parse_error)}, using raw XML"
+                                                            )
 
                                                             # If XML validation fails, try a more aggressive approach
                                                             try:
@@ -228,61 +283,116 @@ class OpenRouterClient(ModelClient):
                                                                 import re
 
                                                                 # Extract the basic structure
-                                                                structure_match = re.search(r'<wiki_structure>(.*?)</wiki_structure>', clean_xml, re.DOTALL)
+                                                                structure_match = re.search(
+                                                                    r"<wiki_structure>(.*?)</wiki_structure>",
+                                                                    clean_xml,
+                                                                    re.DOTALL,
+                                                                )
                                                                 if structure_match:
-                                                                    structure = structure_match.group(1).strip()
+                                                                    structure = structure_match.group(
+                                                                        1
+                                                                    ).strip()
 
                                                                     # Rebuild a clean XML structure
                                                                     clean_structure = "<wiki_structure>\n"
 
                                                                     # Extract title
-                                                                    title_match = re.search(r'<title>(.*?)</title>', structure, re.DOTALL)
+                                                                    title_match = re.search(
+                                                                        r"<title>(.*?)</title>",
+                                                                        structure,
+                                                                        re.DOTALL,
+                                                                    )
                                                                     if title_match:
-                                                                        title = title_match.group(1).strip()
+                                                                        title = title_match.group(
+                                                                            1
+                                                                        ).strip()
                                                                         clean_structure += f"  <title>{title}</title>\n"
 
                                                                     # Extract description
-                                                                    desc_match = re.search(r'<description>(.*?)</description>', structure, re.DOTALL)
+                                                                    desc_match = re.search(
+                                                                        r"<description>(.*?)</description>",
+                                                                        structure,
+                                                                        re.DOTALL,
+                                                                    )
                                                                     if desc_match:
-                                                                        desc = desc_match.group(1).strip()
+                                                                        desc = desc_match.group(
+                                                                            1
+                                                                        ).strip()
                                                                         clean_structure += f"  <description>{desc}</description>\n"
 
                                                                     # Add pages section
-                                                                    clean_structure += "  <pages>\n"
+                                                                    clean_structure += (
+                                                                        "  <pages>\n"
+                                                                    )
 
                                                                     # Extract pages
-                                                                    pages = re.findall(r'<page id="(.*?)">(.*?)</page>', structure, re.DOTALL)
-                                                                    for page_id, page_content in pages:
+                                                                    pages = re.findall(
+                                                                        r'<page id="(.*?)">(.*?)</page>',
+                                                                        structure,
+                                                                        re.DOTALL,
+                                                                    )
+                                                                    for (
+                                                                        page_id,
+                                                                        page_content,
+                                                                    ) in pages:
                                                                         clean_structure += f'    <page id="{page_id}">\n'
 
                                                                         # Extract page title
-                                                                        page_title_match = re.search(r'<title>(.*?)</title>', page_content, re.DOTALL)
+                                                                        page_title_match = re.search(
+                                                                            r"<title>(.*?)</title>",
+                                                                            page_content,
+                                                                            re.DOTALL,
+                                                                        )
                                                                         if page_title_match:
-                                                                            page_title = page_title_match.group(1).strip()
+                                                                            page_title = page_title_match.group(
+                                                                                1
+                                                                            ).strip()
                                                                             clean_structure += f"      <title>{page_title}</title>\n"
 
                                                                         # Extract page description
-                                                                        page_desc_match = re.search(r'<description>(.*?)</description>', page_content, re.DOTALL)
+                                                                        page_desc_match = re.search(
+                                                                            r"<description>(.*?)</description>",
+                                                                            page_content,
+                                                                            re.DOTALL,
+                                                                        )
                                                                         if page_desc_match:
-                                                                            page_desc = page_desc_match.group(1).strip()
+                                                                            page_desc = page_desc_match.group(
+                                                                                1
+                                                                            ).strip()
                                                                             clean_structure += f"      <description>{page_desc}</description>\n"
 
                                                                         # Extract importance
-                                                                        importance_match = re.search(r'<importance>(.*?)</importance>', page_content, re.DOTALL)
+                                                                        importance_match = re.search(
+                                                                            r"<importance>(.*?)</importance>",
+                                                                            page_content,
+                                                                            re.DOTALL,
+                                                                        )
                                                                         if importance_match:
-                                                                            importance = importance_match.group(1).strip()
+                                                                            importance = importance_match.group(
+                                                                                1
+                                                                            ).strip()
                                                                             clean_structure += f"      <importance>{importance}</importance>\n"
 
                                                                         # Extract relevant files
                                                                         clean_structure += "      <relevant_files>\n"
-                                                                        file_paths = re.findall(r'<file_path>(.*?)</file_path>', page_content, re.DOTALL)
-                                                                        for file_path in file_paths:
+                                                                        file_paths = re.findall(
+                                                                            r"<file_path>(.*?)</file_path>",
+                                                                            page_content,
+                                                                            re.DOTALL,
+                                                                        )
+                                                                        for (
+                                                                            file_path
+                                                                        ) in file_paths:
                                                                             clean_structure += f"        <file_path>{file_path.strip()}</file_path>\n"
                                                                         clean_structure += "      </relevant_files>\n"
 
                                                                         # Extract related pages
                                                                         clean_structure += "      <related_pages>\n"
-                                                                        related_pages = re.findall(r'<related>(.*?)</related>', page_content, re.DOTALL)
+                                                                        related_pages = re.findall(
+                                                                            r"<related>(.*?)</related>",
+                                                                            page_content,
+                                                                            re.DOTALL,
+                                                                        )
                                                                         for related in related_pages:
                                                                             clean_structure += f"        <related>{related.strip()}</related>\n"
                                                                         clean_structure += "      </related_pages>\n"
@@ -291,23 +401,35 @@ class OpenRouterClient(ModelClient):
 
                                                                     clean_structure += "  </pages>\n</wiki_structure>"
 
-                                                                    log.info("Successfully rebuilt clean XML structure")
+                                                                    log.info(
+                                                                        "Successfully rebuilt clean XML structure"
+                                                                    )
                                                                     yield clean_structure
                                                                 else:
-                                                                    log.warning("Could not extract wiki structure, using raw XML")
+                                                                    log.warning(
+                                                                        "Could not extract wiki structure, using raw XML"
+                                                                    )
                                                                     yield clean_xml
-                                                            except Exception as rebuild_error:
-                                                                log.warning(f"Failed to rebuild XML: {str(rebuild_error)}, using raw XML")
+                                                            except (
+                                                                Exception
+                                                            ) as rebuild_error:
+                                                                log.warning(
+                                                                    f"Failed to rebuild XML: {str(rebuild_error)}, using raw XML"
+                                                                )
                                                                 yield clean_xml
                                                     else:
                                                         # If we can't extract it, just yield the original content
-                                                        log.warning("Could not extract wiki_structure XML, yielding original content")
+                                                        log.warning(
+                                                            "Could not extract wiki_structure XML, yielding original content"
+                                                        )
                                                         yield xml_content
                                                 else:
                                                     # For other XML content, just yield it as is
                                                     yield content
                                             except Exception as xml_error:
-                                                log.error(f"Error processing XML content: {str(xml_error)}")
+                                                log.error(
+                                                    f"Error processing XML content: {str(xml_error)}"
+                                                )
                                                 yield content
                                         else:
                                             # Not XML, just yield the content
@@ -322,11 +444,14 @@ class OpenRouterClient(ModelClient):
                             return content_generator()
                     except aiohttp.ClientError as e:
                         e_client = e
-                        log.error(f"Connection error with OpenRouter API: {str(e_client)}")
+                        log.error(
+                            f"Connection error with OpenRouter API: {str(e_client)}"
+                        )
 
                         # Return a generator that yields the error message
                         async def connection_error_generator():
                             yield f"Connection error with OpenRouter API: {str(e_client)}. Please check your internet connection and that the OpenRouter API is accessible."
+
                         return connection_error_generator()
 
             except RequestException as e:
@@ -336,16 +461,64 @@ class OpenRouterClient(ModelClient):
                 # Return a generator that yields the error message
                 async def request_error_generator():
                     yield f"Error calling OpenRouter API: {str(e_req)}"
+
                 return request_error_generator()
 
             except Exception as e:
                 e_unexp = e
-                log.error(f"Unexpected error calling OpenRouter API asynchronously: {str(e_unexp)}")
+                log.error(
+                    f"Unexpected error calling OpenRouter API asynchronously:\n{traceback.format_exc()}"
+                )
 
                 # Return a generator that yields the error message
                 async def unexpected_error_generator():
                     yield f"Unexpected error calling OpenRouter API: {str(e_unexp)}"
+
                 return unexpected_error_generator()
+
+        elif model_type == ModelType.EMBEDDER:
+            # Prepare headers
+            headers = {
+                "Authorization": f"Bearer {self.async_client['api_key']}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/AsyncFuncAI/deepwiki-open",
+                "X-Title": "DeepWiki",
+            }
+
+            try:
+                log.info(
+                    f"Making async OpenRouter embedding API call to {self.async_client['base_url']}/embeddings"
+                )
+                log.info(f"Request body: {api_kwargs}")
+
+                async with aiohttp.ClientSession(trust_env=True) as session:
+                    async with session.post(
+                        f"{self.async_client['base_url']}/embeddings",
+                        headers=headers,
+                        json=api_kwargs,
+                        timeout=60,
+                    ) as response:
+                        if response.status != 200:
+                            error_text = await response.text()
+                            log.error(
+                                f"OpenRouter embedding API error ({response.status}): {error_text}"
+                            )
+                            raise ValueError(
+                                f"OpenRouter API error ({response.status}): {error_text}"
+                            )
+
+                        data = await response.json()
+                        log.info(f"Received embedding response from OpenRouter")
+                        return data
+
+            except aiohttp.ClientError as e:
+                log.error(f"Connection error with OpenRouter embedding API: {str(e)}")
+                raise
+            except Exception as e:
+                log.error(
+                    f"Error calling OpenRouter embedding API asynchronously: {str(e)}"
+                )
+                raise
 
         else:
             error_msg = f"Unsupported model type: {model_type}"
@@ -354,7 +527,131 @@ class OpenRouterClient(ModelClient):
             # Return a generator that yields the error message
             async def model_type_error_generator():
                 yield error_msg
+
             return model_type_error_generator()
+
+    def call(self, api_kwargs: Dict = None, model_type: ModelType = None) -> Any:
+        """Make a synchronous call to the OpenRouter API."""
+        api_kwargs = api_kwargs or {}
+
+        # Check if API key is set
+        if not self.sync_client.get("api_key"):
+            error_msg = "OPENROUTER_API_KEY not configured. Please set this environment variable to use OpenRouter."
+            log.error(error_msg)
+            raise ValueError(error_msg)
+
+        # Prepare headers
+        headers = {
+            "Authorization": f"Bearer {self.sync_client['api_key']}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/AsyncFuncAI/deepwiki-open",
+            "X-Title": "DeepWiki",
+        }
+
+        if model_type == ModelType.EMBEDDER:
+            # Make embedding API call
+            try:
+                log.info(
+                    f"Making OpenRouter embedding API call to {self.sync_client['base_url']}/embeddings"
+                )
+                log.info(f"Request body: {api_kwargs}")
+
+                response = requests.post(
+                    f"{self.sync_client['base_url']}/embeddings",
+                    headers=headers,
+                    json=api_kwargs,
+                    timeout=60,
+                )
+
+                if response.status_code != 200:
+                    error_text = response.text
+                    log.error(
+                        f"OpenRouter embedding API error ({response.status_code}): {error_text}"
+                    )
+                    raise ValueError(
+                        f"OpenRouter API error ({response.status_code}): {error_text}"
+                    )
+
+                data = response.json()
+                log.info(f"Received embedding response from OpenRouter")
+                return data
+
+            except RequestException as e:
+                log.error(f"Error calling OpenRouter embedding API: {str(e)}")
+                raise
+
+        elif model_type == ModelType.LLM:
+            # Make chat completion API call
+            try:
+                log.info(
+                    f"Making OpenRouter chat API call to {self.sync_client['base_url']}/chat/completions"
+                )
+                log.info(f"Request body: {api_kwargs}")
+
+                response = requests.post(
+                    f"{self.sync_client['base_url']}/chat/completions",
+                    headers=headers,
+                    json=api_kwargs,
+                    timeout=60,
+                )
+
+                if response.status_code != 200:
+                    error_text = response.text
+                    log.error(
+                        f"OpenRouter chat API error ({response.status_code}): {error_text}"
+                    )
+                    raise ValueError(
+                        f"OpenRouter API error ({response.status_code}): {error_text}"
+                    )
+
+                data = response.json()
+                return data
+
+            except RequestException as e:
+                log.error(f"Error calling OpenRouter chat API: {str(e)}")
+                raise
+        else:
+            raise ValueError(f"Unsupported model type: {model_type}")
+
+    def parse_embedding_response(self, response: Dict) -> EmbedderOutput:
+        """Parse the embedding response to a structure AdalFlow components can understand.
+
+        OpenRouter returns a dict, but adalflow's parse_embedding_response expects an object
+        with .data attribute. We parse the dict directly instead.
+        """
+        try:
+            from adalflow.core.types import Embedding
+
+            # Handle dict response from OpenRouter
+            if isinstance(response, dict):
+                data_list = response.get("data", [])
+                embeddings = []
+                for item in data_list:
+                    embedding_vec = item.get("embedding", [])
+                    if embedding_vec:
+                        embeddings.append(
+                            Embedding(
+                                embedding=embedding_vec, index=item.get("index", 0)
+                            )
+                        )
+
+                usage = None
+                if "usage" in response:
+                    usage = CompletionUsage(
+                        prompt_tokens=response["usage"].get("prompt_tokens", 0),
+                        completion_tokens=0,
+                        total_tokens=response["usage"].get("total_tokens", 0),
+                    )
+
+                return EmbedderOutput(
+                    data=embeddings, error=None, raw_response=response, usage=usage
+                )
+
+            # Fallback to adalflow's parser for object responses
+            return parse_embedding_response(response)
+        except Exception as e:
+            log.error(f"Error parsing the embedding response: {e}")
+            return EmbedderOutput(data=[], error=str(e), raw_response=response)
 
     def _process_completion_response(self, data: Dict) -> GeneratorOutput:
         """Process a non-streaming completion response from OpenRouter."""
@@ -370,7 +667,9 @@ class OpenRouterClient(ModelClient):
             elif "text" in choice:
                 content = choice.get("text", "")
             else:
-                raise ValueError(f"Unexpected response format from OpenRouter: {choice}")
+                raise ValueError(
+                    f"Unexpected response format from OpenRouter: {choice}"
+                )
 
             # Extract usage information if available
             usage = None
@@ -378,15 +677,11 @@ class OpenRouterClient(ModelClient):
                 usage = CompletionUsage(
                     prompt_tokens=data["usage"].get("prompt_tokens", 0),
                     completion_tokens=data["usage"].get("completion_tokens", 0),
-                    total_tokens=data["usage"].get("total_tokens", 0)
+                    total_tokens=data["usage"].get("total_tokens", 0),
                 )
 
             # Create and return the GeneratorOutput
-            return GeneratorOutput(
-                data=content,
-                usage=usage,
-                raw_response=data
-            )
+            return GeneratorOutput(data=content, usage=usage, raw_response=data)
 
         except Exception as e_proc:
             log.error(f"Error processing OpenRouter completion response: {str(e_proc)}")
@@ -404,8 +699,8 @@ class OpenRouterClient(ModelClient):
                     buffer += chunk
 
                     # Process complete lines in the buffer
-                    while '\n' in buffer:
-                        line, buffer = buffer.split('\n', 1)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
                         line = line.strip()
 
                         if not line:
@@ -414,7 +709,7 @@ class OpenRouterClient(ModelClient):
                         log.debug(f"Processing line: {line}")
 
                         # Skip SSE comments (lines starting with :)
-                        if line.startswith(':'):
+                        if line.startswith(":"):
                             log.debug(f"Skipping SSE comment: {line}")
                             continue
 
@@ -431,18 +726,29 @@ class OpenRouterClient(ModelClient):
                                 log.debug(f"Parsed JSON data: {data_obj}")
 
                                 # Extract content from delta
-                                if "choices" in data_obj and len(data_obj["choices"]) > 0:
+                                if (
+                                    "choices" in data_obj
+                                    and len(data_obj["choices"]) > 0
+                                ):
                                     choice = data_obj["choices"][0]
 
-                                    if "delta" in choice and "content" in choice["delta"] and choice["delta"]["content"]:
+                                    if (
+                                        "delta" in choice
+                                        and "content" in choice["delta"]
+                                        and choice["delta"]["content"]
+                                    ):
                                         content = choice["delta"]["content"]
                                         log.debug(f"Yielding delta content: {content}")
                                         yield content
                                     elif "text" in choice:
-                                        log.debug(f"Yielding text content: {choice['text']}")
+                                        log.debug(
+                                            f"Yielding text content: {choice['text']}"
+                                        )
                                         yield choice["text"]
                                     else:
-                                        log.debug(f"No content found in choice: {choice}")
+                                        log.debug(
+                                            f"No content found in choice: {choice}"
+                                        )
                                 else:
                                     log.debug(f"No choices found in data: {data_obj}")
 
@@ -465,15 +771,15 @@ class OpenRouterClient(ModelClient):
                 try:
                     # Convert bytes to string and add to buffer
                     if isinstance(chunk, bytes):
-                        chunk_str = chunk.decode('utf-8')
+                        chunk_str = chunk.decode("utf-8")
                     else:
                         chunk_str = str(chunk)
 
                     buffer += chunk_str
 
                     # Process complete lines in the buffer
-                    while '\n' in buffer:
-                        line, buffer = buffer.split('\n', 1)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
                         line = line.strip()
 
                         if not line:
@@ -482,7 +788,7 @@ class OpenRouterClient(ModelClient):
                         log.debug(f"Processing line: {line}")
 
                         # Skip SSE comments (lines starting with :)
-                        if line.startswith(':'):
+                        if line.startswith(":"):
                             log.debug(f"Skipping SSE comment: {line}")
                             continue
 
@@ -499,18 +805,29 @@ class OpenRouterClient(ModelClient):
                                 log.debug(f"Parsed JSON data: {data_obj}")
 
                                 # Extract content from delta
-                                if "choices" in data_obj and len(data_obj["choices"]) > 0:
+                                if (
+                                    "choices" in data_obj
+                                    and len(data_obj["choices"]) > 0
+                                ):
                                     choice = data_obj["choices"][0]
 
-                                    if "delta" in choice and "content" in choice["delta"] and choice["delta"]["content"]:
+                                    if (
+                                        "delta" in choice
+                                        and "content" in choice["delta"]
+                                        and choice["delta"]["content"]
+                                    ):
                                         content = choice["delta"]["content"]
                                         log.debug(f"Yielding delta content: {content}")
                                         yield content
                                     elif "text" in choice:
-                                        log.debug(f"Yielding text content: {choice['text']}")
+                                        log.debug(
+                                            f"Yielding text content: {choice['text']}"
+                                        )
                                         yield choice["text"]
                                     else:
-                                        log.debug(f"No content found in choice: {choice}")
+                                        log.debug(
+                                            f"No content found in choice: {choice}"
+                                        )
                                 else:
                                     log.debug(f"No choices found in data: {data_obj}")
 
